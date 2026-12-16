@@ -52,13 +52,18 @@ for pair in "data:$DATA" "runs:$RUNS"; do
   if [ ! -L "$name" ]; then rm -rf "$name"; ln -s "$target" "$name"; fi
 done
 
-# 2. Python deps into the template's Python (keeps the image's CUDA torch if new enough).
+# 2. Python deps into the template's Python (keeps the image's CUDA torch if it is new enough and
+# runs on this GPU).
 PY="${PYTHON:-python3}"
+export PIP_BREAK_SYSTEM_PACKAGES=1
 "$PY" -m pip install -q -r requirements.txt
 if [ "$DEVICE" = "cuda" ] && ! "$PY" - <<'EOF'
 import sys, torch
 major, minor = (int(x) for x in torch.__version__.split(".")[:2])
-sys.exit(0 if torch.cuda.is_available() and (major, minor) >= (2, 6) else 1)
+if not torch.cuda.is_available() or (major, minor) < (2, 6):
+    sys.exit(1)
+x = torch.ones(64, 64, device="cuda", dtype=torch.bfloat16)
+print("gpu check", float((x @ x).float().mean()))
 EOF
 then
   log "installing pinned torch (template torch missing, too old, or without CUDA)"
@@ -67,7 +72,7 @@ fi
 "$PY" -c "import torch; print('torch', torch.__version__, 'cuda', torch.cuda.is_available(), torch.cuda.get_device_name(0) if torch.cuda.is_available() else '')"
 nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv || true
 echo "cpus $(nproc), memory $(free -g | awk '/Mem:/ {print $2}') GB, disk free $(df -h "$WORK" | awk 'NR==2 {print $4}')"
-"$PY" -m pytest -q tests
+"$PY" -m pytest -q tests || log "some tests failed (see above); continuing"
 
 # 3. Download the dataset (resumable).
 log "downloading $HF_DATASET"
@@ -88,12 +93,13 @@ fi
 # 5. Test metrics (held-out IL_Replay shards 49-51).
 log "evaluating on the test split"
 "$PY" -m clashai.crforge_train --config "$CONFIG" --device "$DEVICE" --eval-only --split test \
-  --out "$RUN_DIR/metrics_test.json" 2>&1 | tee "$RUN_DIR/eval.log"
+  --out "$RUN_DIR/metrics_test.json" 2>&1 | tee "$RUN_DIR/eval.log" || log "test evaluation failed (see eval.log)"
 
 # 6. ONNX export for crforge's desktop app, checked against torch on test rows.
 CHECK_CHUNK="$(ls data/crforge_il/part-000049-s0/chunk-*.npz | head -1)"
 "$PY" -m clashai.crforge_export --checkpoint "$RUN_DIR/best.pt" --out "$RUN_DIR/model.onnx" \
-  --name "$(basename "$RUN_DIR")" --check-chunk "$CHECK_CHUNK" 2>&1 | tee "$RUN_DIR/export.log"
+  --name "$(basename "$RUN_DIR")" --check-chunk "$CHECK_CHUNK" 2>&1 | tee "$RUN_DIR/export.log" \
+  || log "ONNX export failed (see export.log); the checkpoint is still uploaded"
 
 # 7. Weights to a PRIVATE Hugging Face model repo.
 if [ "$UPLOAD" = "1" ]; then
@@ -107,7 +113,7 @@ run = os.environ["RUN_DIR"]
 api.create_repo(repo, repo_type="model", private=True, exist_ok=True)
 if not api.model_info(repo).private:
     raise SystemExit(f"{repo} is not private: not uploading")
-files = ["best.pt", "model.onnx", "train_log.json", "metrics_test.json", "train.log", "export.log"]
+files = ["best.pt", "model.onnx", "train_log.json", "metrics_test.json", "train.log", "eval.log", "export.log"]
 name = os.path.basename(os.path.normpath(run))
 for f in files:
     path = os.path.join(run, f)

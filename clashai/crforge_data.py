@@ -251,6 +251,9 @@ def download(repo: str, out: str, shards: list[int] | None, max_chunks: int, wor
             by_unit[unit] = []
         by_unit[unit].append(base)
     patterns = []
+    if shards is None and not max_chunks:
+        patterns = ["part-*/*"]
+        by_unit = {}
     for unit in sorted(by_unit):
         chunks = []
         for base in sorted(by_unit[unit]):
@@ -262,7 +265,7 @@ def download(repo: str, out: str, shards: list[int] | None, max_chunks: int, wor
             chunks = chunks[:max_chunks]
         for base in chunks:
             patterns.append(unit + "/" + base)
-    print(f"downloading {len(patterns)} files of {len(by_unit)} units to {out}", flush=True)
+    print(f"downloading to {out}: {len(patterns)} file patterns", flush=True)
     snapshot_download(repo, repo_type="dataset", local_dir=out, allow_patterns=patterns, max_workers=workers)
 
 
