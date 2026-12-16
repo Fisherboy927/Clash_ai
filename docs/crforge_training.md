@@ -29,8 +29,9 @@ Hugging Face repos. Never commit or publish them.
 1. GPU: one RTX 4090 (or any 24 GB Ampere+). Pick a pod with **16+ vCPUs**: the loader decompresses
    the chunks on the CPU and is likely the bottleneck.
 2. Template: RunPod PyTorch (Python 3.12, CUDA 12.x). Volume: **40 GB** at `/workspace`.
-3. Set `HF_TOKEN` (read on the dataset, write on your own repos) in the pod's environment, then in
-   the web terminal, inside `tmux`:
+3. Set `HF_TOKEN` (read on the dataset, write on your own repos) in the pod's environment, best as
+   a RunPod secret (`hf_token`) and the pod variable `HF_TOKEN={{ RUNPOD_SECRET_hf_token }}`. Then
+   in the web terminal, inside `tmux`:
    ```bash
    curl -fsSL https://raw.githubusercontent.com/fisherboy927/clash_ai/main/scripts/runpod_crforge.sh | bash
    ```
