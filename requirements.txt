@@ -5,3 +5,7 @@ pyarrow==26.0.1
 scikit-learn==1.9.1
 huggingface_hub==2.4.0
 pytest==9.2.0
+# ONNX export of the crforge policy (clashai/crforge_export.py)
+onnx==1.23.2
+onnxscript==0.7.2
+onnxruntime==1.32.0

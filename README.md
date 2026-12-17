@@ -1,6 +1,8 @@
 # Clash_ai
 An AI Clash Royale Player
 
+Current model: an imitation policy on crforge-labelled replays, playable in crforge ([docs/crforge_training.md](docs/crforge_training.md); data: [docs/crforge_data.md](docs/crforge_data.md)).
+
 ## Warm-up model on replay data (private prototype)
 
 A play-history-only transformer trained on the Hugging Face dataset
