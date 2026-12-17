@@ -1,0 +1,23 @@
+{
+  "data_dir": "data/crforge_il",
+  "run_dir": "runs/crforge_il_8ep",
+  "val_shards": "48",
+  "test_shards": "49-51",
+  "max_val_chunks": 40,
+  "seed": 0,
+  "model": {"entities": 64, "d_card": 64, "d_entity": 128, "entity_layers": 2, "entity_heads": 4,
+            "width": 512, "trunk_layers": 3, "dropout": 0.1},
+  "epochs": 8,
+  "max_hours": 4.0,
+  "batch_size": 2048,
+  "mix_chunks": 2,
+  "prefetch_factor": 4,
+  "lr": 0.0005,
+  "weight_decay": 0.05,
+  "warmup_fraction": 0.02,
+  "choice_weight": 1.0,
+  "win_weight": 0.5,
+  "amp": true,
+  "loader_workers": 8,
+  "log_every": 500
+}

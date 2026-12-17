@@ -39,7 +39,8 @@ Hugging Face repos. Never commit or publish them.
    `metrics_test.json`, `best.pt`, `model.onnx`; the same files are uploaded to the private model
    repo `Fisherboy927/clash-crforge-policy` (`UPLOAD=0` to skip).
 
-Rerunning the script resumes after the last finished epoch.
+Rerunning the script resumes after the last finished epoch. For the 8-epoch run, set
+`CONFIG=configs/crforge_gpu_8ep.json`; it writes to `crforge_il_8ep/`, next to the first run.
 
 ## Run locally
 
