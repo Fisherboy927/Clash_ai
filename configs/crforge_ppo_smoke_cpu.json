@@ -17,6 +17,6 @@
   "eval_every": 2,
   "eval_envs": 4,
   "eval_threads": 2,
-  "eval_max_steps": 60,
+  "eval_max_steps": 1500,
   "save_every": 2
 }

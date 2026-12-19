@@ -16,6 +16,7 @@
 #
 # Env overrides: WORK, REPO_URL, BRANCH, CONFIG, DEVICE, HF_DATASET, HF_MODEL_REPO, INIT (path in
 # the model repo of the imitation checkpoint), CRFORGE_COMMIT, DATA_VERSION, UPLOAD=0.
+# The run is uploaded at exit even when training stops with an error.
 # The decks and weights come from scraped replays: never push data/ or runs/ anywhere public.
 set -euo pipefail
 
@@ -61,7 +62,8 @@ done
 # 2. JDK 21 and crforge (the env module and the game tables of the data version, from the CDN).
 if ! java -version 2>&1 | grep -q 'version "21'; then
   log "installing JDK 21"
-  apt-get update -qq && apt-get install -y -qq openjdk-21-jdk-headless
+  export DEBIAN_FRONTEND=noninteractive  # no prompt; </dev/null keeps apt off the piped script
+  apt-get update -qq </dev/null && apt-get install -y -qq openjdk-21-jdk-headless </dev/null
 fi
 if [ ! -d "$CRFORGE/.git" ]; then
   git clone https://github.com/voonhous/crforge "$CRFORGE"
@@ -79,8 +81,18 @@ PY="${PYTHON:-python3}"
 export PIP_BREAK_SYSTEM_PACKAGES=1
 "$PY" -m pip install -q -r requirements.txt
 "$PY" -m pip install -q -e "$CRFORGE/python"
-if [ "$DEVICE" = "cuda" ] && ! "$PY" -c "import sys, torch; sys.exit(0 if torch.cuda.is_available() else 1)"; then
-  log "installing pinned torch (template torch missing or without CUDA)"
+if [ "$DEVICE" = "cuda" ] && ! "$PY" - <<'PYEOF'
+import sys
+import numpy
+import torch
+major, minor = (int(x) for x in torch.__version__.split(".")[:2])
+if not torch.cuda.is_available() or (major, minor) < (2, 6):
+    sys.exit(1)
+x = torch.ones(64, 64, device="cuda")
+print("gpu check", float((x @ x).mean()), "numpy check", float(torch.from_numpy(numpy.ones(2)).sum()))
+PYEOF
+then
+  log "installing pinned torch (template torch missing, too old, or without CUDA)"
   "$PY" -m pip install -q -r requirements-torch.txt --index-url https://download.pytorch.org/whl/cu128
 fi
 "$PY" -c "import torch; print('torch', torch.__version__, 'cuda', torch.cuda.is_available())"
@@ -99,27 +111,14 @@ if [ ! -f "$DECKS" ]; then
   "$PY" -m clashai.crforge_decks --repo "$HF_DATASET" --out "$DECKS" --units 48
 fi
 
-# 5. Train (resumes from last.pt).
+# 5. Train (resumes from last.pt). Whatever happens from here, the run is uploaded at exit.
 RUN_DIR="$("$PY" -c "import json; print(json.load(open('$CONFIG'))['run_dir'])")"
 mkdir -p "$RUN_DIR"
-log "training ($CONFIG)"
-"$PY" -m clashai.crforge_ppo --config "$CONFIG" --install "$CRFORGE/env/build/install/env" \
-  --tables "$HOME/.crforge/tables/$DATA_VERSION" --device "$DEVICE" --resume 2>&1 | tee -a "$RUN_DIR/train.log"
-
-# 6. ONNX export of the best checkpoint for crforge's desktop app: one that names the pool's most
-# seen deck (the desktop asks for a deck otherwise), checked against torch.
-read -r DECK SLOTS < <("$PY" -c "
-import json
-d = json.load(open('$DECKS'))['decks'][0]
-print(','.join(d['cards']), ','.join(str(x) for x in d['slots']))")
-"$PY" -m clashai.crforge_export --checkpoint "$RUN_DIR/best.pt" --out "$RUN_DIR/model.onnx" \
-  --name "$(basename "$RUN_DIR")" --deck "$DECK" --deck-slots "$SLOTS" 2>&1 | tee "$RUN_DIR/export.log" \
-  || log "ONNX export failed (see export.log); the checkpoint is still uploaded"
-
-# 7. Weights and logs to a PRIVATE Hugging Face model repo.
-if [ "$UPLOAD" = "1" ]; then
-  log "uploading to $HF_MODEL_REPO (private)"
-  RUN_DIR="$RUN_DIR" HF_MODEL_REPO="$HF_MODEL_REPO" "$PY" - <<'PYEOF'
+upload() {
+  if [ "$UPLOAD" != "1" ]; then return; fi
+  log "uploading $RUN_DIR to $HF_MODEL_REPO (private)"
+  RUN_DIR="$RUN_DIR" HF_MODEL_REPO="$HF_MODEL_REPO" "$PY" - <<'PYEOF' || log "upload failed"
+import glob
 import os
 from huggingface_hub import HfApi
 api = HfApi()
@@ -129,12 +128,32 @@ api.create_repo(repo, repo_type="model", private=True, exist_ok=True)
 if not api.model_info(repo).private:
     raise SystemExit(f"{repo} is not private: not uploading")
 name = os.path.basename(os.path.normpath(run))
-for f in ["best.pt", "last.pt", "model.onnx", "train_log.jsonl", "eval_log.jsonl", "train.log", "export.log",
-          "metadata.json"]:
+files = ["best.pt", "last.pt", "model.onnx", "train_log.jsonl", "eval_log.jsonl", "train.log", "export.log",
+         "metadata.json"]
+for path in sorted(glob.glob(os.path.join(run, "update_*.pt"))):
+    files.append(os.path.basename(path))
+for f in files:
     path = os.path.join(run, f)
     if os.path.exists(path):
         api.upload_file(path_or_fileobj=path, path_in_repo=f"{name}/{f}", repo_id=repo, repo_type="model")
         print("uploaded", f)
 PYEOF
-fi
-log "done: $REPO/$RUN_DIR (best.pt, model.onnx, eval_log.jsonl)"
+}
+trap upload EXIT
+log "training ($CONFIG)"
+"$PY" -m clashai.crforge_ppo --config "$CONFIG" --install "$CRFORGE/env/build/install/env" \
+  --tables "$HOME/.crforge/tables/$DATA_VERSION" --device "$DEVICE" --resume 2>&1 | tee -a "$RUN_DIR/train.log" \
+  || log "training stopped with an error (see train.log); exporting and uploading what there is"
+
+# 6. ONNX export of the best checkpoint (last.pt if no evaluation decided a game) for crforge's
+# desktop app: one that names the pool's most seen deck (the desktop asks for a deck otherwise).
+CHECKPOINT="$RUN_DIR/best.pt"
+if [ ! -f "$CHECKPOINT" ]; then CHECKPOINT="$RUN_DIR/last.pt"; fi
+read -r DECK SLOTS < <("$PY" -c "
+import json
+d = json.load(open('$DECKS'))['decks'][0]
+print(','.join(d['cards']), ','.join(str(x) for x in d['slots']))")
+"$PY" -m clashai.crforge_export --checkpoint "$CHECKPOINT" --out "$RUN_DIR/model.onnx" \
+  --name "$(basename "$RUN_DIR")" --deck "$DECK" --deck-slots "$SLOTS" 2>&1 | tee "$RUN_DIR/export.log" \
+  || log "ONNX export failed (see export.log); the checkpoints are still uploaded"
+log "done: $REPO/$RUN_DIR (best.pt, model.onnx, eval_log.jsonl); uploading"

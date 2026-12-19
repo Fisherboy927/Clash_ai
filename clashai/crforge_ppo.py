@@ -22,17 +22,20 @@ entropy bonus).
   seat's tower balance, as in ppo.py. An episode cut short (a fault, or `max_ticks`) has no result:
   it takes no shaping on its last step and bootstraps from its value. The episodes still running at
   a rollout's end (and so at a redeal) bootstrap from the value of the next observation.
-- Update: GAE, advantages normalised per minibatch, then `ppo_loss` over `minibatches` for
+- Update: GAE, advantages normalised over the rollout, then `ppo_loss` over `minibatches` for
   `epochs`; the remaining epochs are skipped once an epoch's mean change from the rollout policy
-  (`approx_kl_old`) passes `target_kl`.
+  (`approx_kl_old`) passes `target_kl`. The policy's and the value head's gradients are clipped
+  apart.
 - Evaluation: every `eval_every` updates, `eval_envs` battles against the frozen imitation policy
   on fixed seeds and decks, kept apart from the training seeds. Each pair of battles is one
-  matchup and seed, with the learner on either side (so on either deck). best.pt has the best
-  score, (wins + draws / 2) / episodes; the imitation policy itself scores about 0.5.
+  matchup and seed, with the learner on either side (so on either deck). The score is
+  (wins + draws / 2) / decided episodes (cut-short ones have no result); the imitation policy
+  itself scores about 0.5. best.pt has the best score. None during the value warm-up.
 
 Outputs in `run_dir` (gitignored, never committed): last.pt (for --resume), best.pt,
-metadata.json (the vector's schema export), train_log.jsonl (one line per update) and
-eval_log.jsonl. Export a checkpoint for crforge's desktop app with
+update_NNNNN.pt every `keep_every` updates, metadata.json (the vector's schema export),
+train_log.jsonl (one line per update) and eval_log.jsonl. `max_hours` is per invocation: a
+resumed run gets its own budget. Export a checkpoint for crforge's desktop app with
 `python -m clashai.crforge_export --checkpoint <run_dir>/best.pt --out model.onnx`.
 """
 
@@ -103,10 +106,12 @@ DEFAULTS = {
     "snapshot_every": 50,
     "snapshot_pool": 10,
     "eval_every": 25,
-    "eval_envs": 64,
+    "eval_envs": 256,
     "eval_threads": 8,
     "eval_max_steps": 2400,
     "save_every": 10,
+    "keep_every": 100,
+    "synthetic_fault_at": -1,
 }
 
 
@@ -251,6 +256,29 @@ def append_jsonl(path: Path, row: dict) -> None:
         f.write(json.dumps(row) + "\n")
 
 
+def trim_log(path: Path, update: int) -> None:
+    """Keeps the rows of a jsonl log up to `update`."""
+    if not path.exists():
+        return
+    kept = []
+    for line in path.read_text().splitlines():
+        if line.strip() and json.loads(line)["update"] <= update:
+            kept.append(line)
+    text = ""
+    for line in kept:
+        text += line + "\n"
+    path.write_text(text)
+
+
+def score_of(result: dict) -> float | None:
+    """(wins + draws / 2) / decided episodes; None with no decided episode. Episodes cut short (a
+    fault, the tick limit, the step limit) have no result and are left out."""
+    decided = result["wins"] + result["losses"] + result["draws"]
+    if decided == 0:
+        return None
+    return (result["wins"] + 0.5 * result["draws"]) / decided
+
+
 # -- crforge's vector ------------------------------------------------------------------------------
 
 
@@ -259,7 +287,8 @@ def make_vector(count: int, threads: int, args, cfg: dict):
 
     if args.engine == "synthetic":
         return VectorBattle(count, threads, install=args.install, engine="synthetic",
-                            synthetic_episode_steps=cfg["synthetic_episode_steps"])
+                            synthetic_episode_steps=cfg["synthetic_episode_steps"],
+                            synthetic_fault_at=cfg["synthetic_fault_at"])
     config = LadderConfig(level=cfg["card_level"], tower_level=cfg["tower_level"], max_ticks=cfg["max_ticks"])
     return VectorBattle(count, threads, install=args.install, tables=args.tables, config=config)
 
@@ -284,7 +313,7 @@ class Evaluator:
     seat 1 in the second, so it plays the matchup from both sides."""
 
     def __init__(self, vector, pool: list[dict], cfg: dict, obs_ints: int, device: torch.device):
-        self.vector = vector
+        self.vector = vector  # autoreset stays on: crforge refuses to step a done battle without it
         self.obs_ints = obs_ints
         self.device = device
         self.max_steps = cfg["eval_max_steps"]
@@ -360,7 +389,7 @@ class Evaluator:
         unfinished = int((~finished).sum())
         result["episodes"] += unfinished
         result["truncated"] += unfinished
-        result["score"] = (result["wins"] + 0.5 * result["draws"]) / max(result["episodes"], 1)
+        result["score"] = score_of(result)
         result["play_rate"] = result["plays"] / max(result["decisions"], 1)
         result["steps"] = steps
         return result
@@ -404,10 +433,18 @@ class Trainer:
         self.update = 0
         self.decisions = 0
         self.best_score = -1.0
+        self.seconds_before = 0.0  # training time of earlier runs this one resumed
+        self.started = None
         self.kinds = battle_kinds(cfg)
         self.layout = seat_layout(self.kinds)
 
     # checkpoints
+
+    def elapsed(self) -> float:
+        """Training seconds so far, earlier runs included."""
+        if self.started is None:
+            return self.seconds_before
+        return self.seconds_before + time.time() - self.started
 
     def checkpoint_state(self, full: bool) -> dict:
         state = {
@@ -420,6 +457,7 @@ class Trainer:
             "update": self.update,
             "decisions": self.decisions,
             "best_score": self.best_score,
+            "seconds": self.elapsed(),
         }
         if full:
             state["optimizer"] = self.optimizer.state_dict()
@@ -441,7 +479,9 @@ class Trainer:
         if not path.exists():
             print(f"no {path}: starting from {self.cfg['init_checkpoint']}", flush=True)
             return
-        state = torch.load(path, map_location=self.device, weights_only=False)
+        # On the CPU: the RNG states must stay CPU tensors, and the snapshot pool stays off the GPU;
+        # load_state_dict moves the weights and the optimizer state to the parameters' device.
+        state = torch.load(path, map_location="cpu", weights_only=False)
         self.model.load_state_dict(state["model"])
         self.optimizer.load_state_dict(state["optimizer"])
         self.snapshots = state["snapshots"]
@@ -449,9 +489,13 @@ class Trainer:
         self.update = state["update"]
         self.decisions = state["decisions"]
         self.best_score = state["best_score"]
+        self.seconds_before = state.get("seconds", 0.0)
         self.rng.bit_generator.state = state["numpy_rng"]
         torch.set_rng_state(state["torch_rng"])
         self.generator.set_state(state["generator"])
+        # rows logged after the last save are played again: drop them
+        for name in ("train_log.jsonl", "eval_log.jsonl"):
+            trim_log(self.run_dir / name, self.update)
         print(f"resumed {path} at update {self.update}", flush=True)
 
     # opponents
@@ -518,7 +562,8 @@ class Trainer:
         winner_at = s.info["winner"]
         fault_at = s.info["fault"]
         illegal_at = [s.info["illegal_0"], s.info["illegal_1"]]
-        stats = {"episodes": 0, "faults": 0, "truncated": 0, "decisions": 0, "plays": 0, "illegal": 0}
+        stats = {"episodes": 0, "faults": 0, "truncated": 0, "start_faults": 0, "decisions": 0, "plays": 0,
+                 "illegal": 0}
         for kind in OPPONENT_KINDS:
             for outcome in ("wins", "losses", "draws"):
                 stats[outcome + "_" + kind] = 0
@@ -563,7 +608,12 @@ class Trainer:
                     stats["plays"] += 1
                 stats["illegal"] += int(vector.infos[envs[k], illegal_at[seats[k]]])
             for i in range(len(done)):
-                if not done[i] or resetting[i]:
+                if done[i] and resetting[i]:
+                    # The restart itself faulted (a deck the core refuses at the match start, say):
+                    # the battle gives no samples until the next redeal.
+                    stats["start_faults"] += 1
+                    continue
+                if not done[i]:
                     continue
                 stats["episodes"] += 1
                 if int(vector.infos[i, fault_at]) != 0:
@@ -595,6 +645,14 @@ class Trainer:
         }
         kept = buffers["valid"].flatten().nonzero().squeeze(1)
         warmup = in_value_warmup(update, cfg)
+        if cfg["normalize_advantages"] and len(kept) > 1:
+            # over the whole rollout's valid samples, once
+            a = flat["advantages"][kept]
+            flat["advantages"] = (flat["advantages"] - a.mean()) / (a.std() + 1e-8)
+        if not warmup:
+            # The frozen reference's log-probabilities, once per update rather than once per epoch.
+            # During the warm-up the policy is the reference and ppo_loss needs none.
+            flat["ref_logp"] = self.reference_logp(flat["observations"], flat["masks"], kept)
         totals = {}
         for name in LOSS_PIECES:
             totals[name] = 0.0
@@ -602,8 +660,10 @@ class Trainer:
         epochs_run = 0
         stopped_early = False
         kl_coef = 0.0
+        policy_params = list(self.model.policy.parameters())
+        value_params = list(self.model.value_head.parameters())
         for _ in range(cfg["epochs"]):
-            order = kept[torch.randperm(len(kept), device=kept.device)]
+            order = kept[torch.randperm(len(kept), device=kept.device, generator=self.generator)]
             epoch_kl = 0.0
             epoch_batches = 0
             for index in order.chunk(cfg["minibatches"]):
@@ -612,13 +672,13 @@ class Trainer:
                 batch = {}
                 for name in flat:
                     batch[name] = flat[name][index]
-                if cfg["normalize_advantages"]:
-                    a = batch["advantages"]
-                    batch["advantages"] = (a - a.mean()) / (a.std() + 1e-8)
                 loss, pieces = ppo_loss(self.model, self.reference, batch, cfg, update)
                 self.optimizer.zero_grad(set_to_none=True)
                 loss.backward()
-                torch.nn.utils.clip_grad_norm_(self.model.parameters(), cfg["max_grad_norm"])
+                # apart: a large value gradient must not shrink the policy's, nor the other way
+                if not warmup:
+                    torch.nn.utils.clip_grad_norm_(policy_params, cfg["max_grad_norm"])
+                torch.nn.utils.clip_grad_norm_(value_params, cfg["max_grad_norm"])
                 self.optimizer.step()
                 for name in LOSS_PIECES:
                     totals[name] += pieces[name]
@@ -640,17 +700,31 @@ class Trainer:
         out["warmup"] = warmup
         return out
 
+    def reference_logp(self, observations: torch.Tensor, masks: torch.Tensor, kept: torch.Tensor) -> torch.Tensor:
+        """The reference policy's log-probabilities of every flat sample (rows not kept stay 0),
+        in chunks the size of a minibatch."""
+        out = torch.zeros(masks.shape, dtype=torch.float32, device=masks.device)
+        rows = max(1, math.ceil(len(kept) / self.cfg["minibatches"]))
+        with torch.no_grad():
+            for start in range(0, len(kept), rows):
+                index = kept[start: start + rows]
+                logits, _ = self.reference(observations[index], masks[index])
+                out[index] = torch.log_softmax(logits.float(), dim=-1)
+        return out
+
     def evaluate(self, evaluator: Evaluator, seconds: float) -> dict:
         result = evaluator.run(self.model, self.reference)
         result["update"] = self.update
         result["decisions_trained"] = self.decisions
         result["seconds"] = round(seconds)
         append_jsonl(self.run_dir / "eval_log.jsonl", result)
+        score = result["score"]
+        score_text = "none decided" if score is None else f"{score:.3f}"
         print(f"eval   update {self.update:5d}  vs imitation: won {result['wins']} lost {result['losses']} "
               f"drew {result['draws']} cut {result['truncated']} of {result['episodes']}  "
-              f"score {result['score']:.3f}  play rate {result['play_rate']:.3f}", flush=True)
-        if result["score"] > self.best_score:
-            self.best_score = result["score"]
+              f"score {score_text}  play rate {result['play_rate']:.3f}", flush=True)
+        if score is not None and score > self.best_score:
+            self.best_score = score
             self.save("best.pt", full=False)
         return result
 
@@ -666,7 +740,8 @@ class Trainer:
                 eval_vector = stack.enter_context(make_vector(cfg["eval_envs"], cfg["eval_threads"], self.args, cfg))
                 evaluator = Evaluator(eval_vector, self.pool, cfg, self.obs_ints, self.device)
             buffers = self.make_buffers(vector.schema.actions)
-            started = time.time()
+            self.started = time.time()
+            started = self.started
             if evaluator is not None and self.update == 0:
                 self.evaluate(evaluator, 0.0)
             self.redeal(vector)
@@ -692,11 +767,11 @@ class Trainer:
                 if not losses["warmup"] and self.update % cfg["snapshot_every"] == 0:
                     self.add_snapshot()
 
-                seconds = time.time() - started
-                row = {"update": self.update, "decisions": self.decisions, "seconds": round(seconds, 1),
-                       "rollout_seconds": round(rollout_seconds, 2)}
+                seconds = self.elapsed()
+                row = {"update": self.update, "seconds": round(seconds, 1), "rollout_seconds": round(rollout_seconds, 2)}
                 for name in stats:
-                    row[name] = stats[name]
+                    row[name] = stats[name]  # "decisions": this update's learner samples
+                row["decisions_total"] = self.decisions
                 row["play_rate"] = stats["plays"] / max(stats["decisions"], 1)
                 for name in losses:
                     row[name] = losses[name]
@@ -708,21 +783,27 @@ class Trainer:
                 ev_text = "nan" if math.isnan(ev) else f"{ev:.2f}"
                 print(f"update {self.update:5d}{' (value warm-up)' if losses['warmup'] else ''}  "
                       f"decisions {self.decisions:10d}  {stats['decisions'] / max(rollout_seconds, 1e-9):6.0f}/s  "
-                      f"episodes {stats['episodes']:3d}{against}  faults {stats['faults']}  "
+                      f"episodes {stats['episodes']:3d}{against}  faults {stats['faults']}"
+                      f"{'+' + str(stats['start_faults']) + ' at start' if stats['start_faults'] else ''}  "
                       f"play rate {row['play_rate']:.3f}  policy {losses['policy']:+.4f}  "
                       f"value {losses['value']:.4f}  ev {ev_text}  kl_ref {losses['kl_ref']:.4f}  "
                       f"kl_old {losses['approx_kl_old']:.4f}  clip {losses['clip_fraction']:.3f}  "
                       f"epochs {losses['epochs_run']}", flush=True)
 
-                if evaluator is not None and self.update % cfg["eval_every"] == 0:
+                # no evaluation during the warm-up: the policy has not changed
+                if evaluator is not None and not losses["warmup"] and self.update % cfg["eval_every"] == 0:
                     self.evaluate(evaluator, seconds)
                     last_eval = self.update
                 if self.update % cfg["save_every"] == 0:
                     self.save("last.pt", full=True)
-            if evaluator is not None and last_eval != self.update:
-                self.evaluate(evaluator, time.time() - started)
+                if cfg["keep_every"] and self.update % cfg["keep_every"] == 0:
+                    self.save(f"update_{self.update:05d}.pt", full=False)  # to go back to, if a run degrades
+            warmup_only = in_value_warmup(self.update - 1, cfg)
+            if evaluator is not None and last_eval != self.update and not warmup_only:
+                self.evaluate(evaluator, self.elapsed())
             self.save("last.pt", full=True)
-        print(f"done: update {self.update}, best score {self.best_score:.3f}, {self.run_dir}", flush=True)
+        print(f"done: update {self.update}, best score {self.best_score:.3f} ({self.elapsed() / 3600:.2f} h), "
+              f"{self.run_dir}", flush=True)
 
 
 def main(argv=None):

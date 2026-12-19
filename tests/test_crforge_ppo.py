@@ -186,6 +186,38 @@ def test_rl_checkpoint_exports_to_onnx_with_the_value_head(tmp_path):
     assert meta["crforge.name"] == "clashai-rl"
 
 
+def test_evaluation_plays_each_matchup_from_both_sides():
+    from clashai.crforge_ppo import TRAIN_SEED_LOW, Evaluator
+
+    pool = []
+    for k in range(5):
+        cards = []
+        for j in range(8):
+            cards.append(f"C{k}_{j}")
+        pool.append({"cards": cards, "slots": [k % 2, 0, 0, 0, 0, 0, 0, 0], "count": 1})
+    fake = SimpleNamespace(count=8)
+    cfg = {"eval_max_steps": 10, "seed": 3}
+    evaluator = Evaluator(fake, pool, cfg, obs_ints=1, device=torch.device("cpu"))
+    for pair in range(4):
+        a = 2 * pair
+        b = a + 1
+        assert evaluator.seeds[a] == evaluator.seeds[b] < TRAIN_SEED_LOW
+        for side in (0, 1):
+            assert evaluator.cards[side][a] == evaluator.cards[side][b]
+            assert evaluator.slots[side][a] == evaluator.slots[side][b]
+        assert evaluator.learner_seat[a] == 0 and evaluator.learner_seat[b] == 1
+    again = Evaluator(SimpleNamespace(count=8), pool, cfg, obs_ints=1, device=torch.device("cpu"))
+    assert again.seeds == evaluator.seeds  # the same battles at every evaluation and on resume
+
+
+def test_score_leaves_out_episodes_with_no_result():
+    from clashai.crforge_ppo import score_of
+
+    assert score_of({"wins": 3, "losses": 1, "draws": 0, "truncated": 4}) == 0.75
+    assert score_of({"wins": 1, "losses": 1, "draws": 2, "truncated": 0}) == 0.5
+    assert score_of({"wins": 0, "losses": 0, "draws": 0, "truncated": 4}) is None
+
+
 def crforge_install():
     install = os.environ.get("CRFORGE_INSTALL", "")
     if not install or not Path(install).is_dir():
@@ -194,11 +226,9 @@ def crforge_install():
     return install
 
 
-def test_a_tiny_training_runs_and_resumes_on_synthetic_battles(tmp_path):
-    install = crforge_install()
+def synthetic_setup(tmp_path, install, **overrides):
+    """An imitation checkpoint on the synthetic vector's schema, and a tiny config around it."""
     from crforge_env import VectorBattle
-
-    from clashai.crforge_ppo import Trainer
 
     with VectorBattle(2, 1, install=install, engine="synthetic") as vector:
         metadata = json.loads(json.dumps(vector.metadata))
@@ -209,6 +239,7 @@ def test_a_tiny_training_runs_and_resumes_on_synthetic_battles(tmp_path):
     metadata["vocabulary"] = {"names": names, "buff_names": []}
     model_cfg = dict(SMALL)
     model_cfg["dropout"] = 0.1
+    torch.manual_seed(0)
     policy = build_policy(metadata, model_cfg)
     init = tmp_path / "imitation.pt"
     torch.save({"model": policy.state_dict(), "config": {"model": model_cfg}, "metadata": metadata}, init)
@@ -218,27 +249,56 @@ def test_a_tiny_training_runs_and_resumes_on_synthetic_battles(tmp_path):
         "synthetic_episode_steps": 20, "updates": 3, "epochs": 2, "minibatches": 2,
         "value_warmup_updates": 1, "snapshot_every": 1, "snapshot_pool": 3, "redeal_every": 2,
         "eval_every": 2, "eval_envs": 2, "eval_threads": 1, "eval_max_steps": 40, "save_every": 1,
+        "keep_every": 2,
     }
+    for key in overrides:
+        config[key] = overrides[key]
     config_path = tmp_path / "ppo.json"
     config_path.write_text(json.dumps(config))
     args = SimpleNamespace(install=install, tables="", engine="synthetic", device="cpu")
-    cfg = load_config(str(config_path))
-    trainer = Trainer(cfg, args)
-    trainer.run()
-    run = tmp_path / "run"
+    return load_config(str(config_path)), args, policy
+
+
+def read_jsonl(path):
     rows = []
-    for line in (run / "train_log.jsonl").read_text().splitlines():
+    for line in path.read_text().splitlines():
         rows.append(json.loads(line))
+    return rows
+
+
+def test_a_tiny_training_runs_and_resumes_on_synthetic_battles(tmp_path):
+    install = crforge_install()
+    from clashai.crforge_ppo import Trainer
+
+    cfg, args, imitation = synthetic_setup(tmp_path, install)
+    run = tmp_path / "run"
+
+    # the warm-up alone: the policy is bit-identical to the imitation policy, the value head moved
+    cfg["updates"] = 1
+    first = Trainer(cfg, args)
+    value_before = first.model.value_head[2].weight.detach().clone()
+    first.run()
+    want = imitation.state_dict()
+    got = first.model.policy.state_dict()
+    for name in want:
+        assert torch.equal(got[name], want[name]), name
+    assert not torch.equal(first.model.value_head[2].weight, value_before)
+
+    cfg["updates"] = 3
+    second = Trainer(cfg, args)
+    second.resume()
+    assert second.update == 1
+    second.run()
+    rows = read_jsonl(run / "train_log.jsonl")
     assert [row["update"] for row in rows] == [1, 2, 3]
     assert rows[0]["warmup"] is True and rows[1]["warmup"] is False
     # five learner seats for 24 steps, less the step after each episode's end (synthetic episodes
     # end at step 20, and the restart's step is left out of the loss)
     assert rows[0]["decisions"] == 24 * 5 - 5
     assert rows[0]["episodes"] > 0
-    evals = []
-    for line in (run / "eval_log.jsonl").read_text().splitlines():
-        evals.append(json.loads(line))
-    assert [row["update"] for row in evals] == [0, 2, 3]
+    assert rows[2]["seconds"] >= rows[0]["seconds"]  # training time carries over a resume
+    evals = read_jsonl(run / "eval_log.jsonl")
+    assert [row["update"] for row in evals] == [0, 2, 3]  # none in the warm-up
     for row in evals:
         assert row["episodes"] == 2
     state = torch.load(run / "last.pt", weights_only=False)
@@ -247,13 +307,52 @@ def test_a_tiny_training_runs_and_resumes_on_synthetic_battles(tmp_path):
     for name in state["model"]:
         assert torch.isfinite(state["model"][name].float()).all(), name
     assert (run / "best.pt").exists() and (run / "metadata.json").exists()
+    assert (run / "update_00002.pt").exists()
     loaded, _ = load_rl(str(run / "last.pt"))
     assert loaded.value_head is not None
 
+    # a resume restores the optimizer, the snapshot pool and the best score
     cfg["updates"] = 4
-    again = Trainer(cfg, args)
-    again.resume()
-    assert again.update == 3
-    again.run()
-    lines = (run / "train_log.jsonl").read_text().splitlines()
-    assert json.loads(lines[-1])["update"] == 4
+    third = Trainer(cfg, args)
+    third.resume()
+    assert third.update == 3
+    assert third.best_score == state["best_score"]
+    assert len(third.snapshots) == 3
+    for name in state["snapshots"][2]:
+        assert torch.equal(third.snapshots[2][name], state["snapshots"][2][name])
+    restored = third.optimizer.state_dict()["state"]
+    saved = state["optimizer"]["state"]
+    assert len(restored) == len(saved) > 0
+    for key in saved:
+        assert torch.equal(restored[key]["exp_avg"].cpu(), saved[key]["exp_avg"])
+    third.run()
+    assert read_jsonl(run / "train_log.jsonl")[-1]["update"] == 4
+
+
+def test_a_cut_short_episode_bootstraps_and_its_restart_is_left_out(tmp_path):
+    install = crforge_install()
+    from clashai.crforge_ppo import Trainer, make_vector
+
+    cfg, args, _ = synthetic_setup(tmp_path, install, synthetic_fault_at=6, synthetic_episode_steps=50,
+                                   envs_self=1, envs_reference=1, envs_snapshot=0, steps=16, shaping=1.0)
+    trainer = Trainer(cfg, args)
+    with make_vector(2, 1, args, cfg) as vector:
+        trainer.redeal(vector)
+        buffers = trainer.make_buffers(vector.schema.actions)
+        resetting = np.zeros(2, dtype=bool)
+        stats, _ = trainer.collect(vector, buffers, resetting)
+    assert stats["faults"] > 0 and stats["truncated"] == stats["faults"]
+    dones = buffers["dones"]
+    cut_steps = 0
+    for t in range(cfg["steps"]):
+        for k in range(dones.shape[1]):
+            if dones[t, k] == 0:
+                continue
+            cut_steps += 1
+            # no result, no shaping: only gamma times the value of the last observation
+            want = cfg["gamma"] * float(buffers["values"][t, k])
+            assert abs(float(buffers["rewards"][t, k]) - want) < 1e-5
+            if t + 1 < cfg["steps"]:
+                assert buffers["valid"][t + 1, k] == 0  # the restart step is left out
+                assert buffers["rewards"][t + 1, k] == 0
+    assert cut_steps > 0

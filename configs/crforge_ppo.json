@@ -36,8 +36,9 @@
   "snapshot_every": 50,
   "snapshot_pool": 10,
   "eval_every": 25,
-  "eval_envs": 64,
+  "eval_envs": 256,
   "eval_threads": 8,
   "eval_max_steps": 2400,
-  "save_every": 10
+  "save_every": 10,
+  "keep_every": 100
 }

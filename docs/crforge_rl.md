@@ -21,10 +21,13 @@ and loss pieces are in `clashai/crforge_rl.py`.
   short (fault or `max_ticks`) and episodes still running at a rollout's end bootstrap from the value.
 - **Update:** GAE, then clipped PPO with a KL penalty to the imitation policy and no entropy bonus.
   The first `value_warmup_updates` updates train only the value head. Epochs stop early once the
-  policy moves more than `target_kl` from the rollout policy.
-- **Evaluation:** every `eval_every` updates, `eval_envs` battles against the imitation policy on fixed
-  seeds and decks, each matchup played from both sides. `best.pt` is the best score
-  ((wins + draws/2) / episodes). The imitation policy scores about 0.5 against itself.
+  policy moves more than `target_kl` from the rollout policy. Policy and value gradients are
+  clipped apart.
+- **Evaluation:** every `eval_every` updates (not during the warm-up), `eval_envs` (256) battles
+  against the imitation policy on fixed seeds and decks, each matchup played from both sides.
+  Score = (wins + draws/2) / decided battles; the imitation policy scores about 0.5 against itself.
+  `best.pt` is the best score, and `update_NNNNN.pt` is kept every `keep_every` updates in case
+  the best pick was luck (256 games: about +-0.03).
 
 | Fix from the design review | Where |
 |---|---|
@@ -47,7 +50,9 @@ curl -fsSL https://raw.githubusercontent.com/fisherboy927/clash_ai/main/scripts/
 
 It builds crforge (JDK 21, game tables from the CDN), downloads the imitation checkpoint, builds the
 deck pool, trains (resuming from `last.pt`), exports `model.onnx` and uploads the run to
-`crforge_ppo/` in the private model repo. Set `threads` and `eval_threads` to about the pod's vCPUs.
+`crforge_ppo/` in the private model repo, also when training stops with an error. Set `threads`
+and `eval_threads` to about the pod's vCPUs. Before this is merged, add `BRANCH=<branch>` and use
+that branch in the URL. `max_hours` counts per run: a resumed run gets its own budget.
 
 Locally (crforge built as in [crforge_data.md](crforge_data.md), its `python/` package installed):
 
@@ -68,9 +73,14 @@ a tiny training on crforge's synthetic environments.
 - `train_log.jsonl`: `play_rate` (the imitation policy plays on about 3-5% of decisions; far above
   that means card spam), `kl_ref` (distance from the imitation policy), `explained_variance` (the
   value head, should rise during warm-up), `approx_kl_old` and `epochs_run` (frequent early stops
-  mean the learning rate is too high), `faults`.
+  mean the learning rate is too high), `faults` and `start_faults` (a deck the engine refuses at
+  the match start; that battle gives no samples until the next redeal).
 
 ## Checked (2026-12-19, CPU, no GPU run yet)
+
+Reviewed by a Fable 5.2 pass; its fixes are in (resume on GPU, gradient clipping, evaluation
+score and size, upload on failure, kept checkpoints, more tests).
+
 
 - 5 updates on real Ladder battles from the 8-epoch checkpoint: full episodes end and are counted,
   evaluation finishes, about 230 decisions/s on 2 CPU threads.

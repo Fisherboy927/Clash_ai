@@ -140,7 +140,8 @@ def entropy_and_kl(logp: torch.Tensor, ref_logp: torch.Tensor, masks: torch.Tens
 
 def ppo_loss(model: RLPolicy, reference: CrforgePolicy, batch: dict, cfg: dict, update: int):
     """The loss of one PPO minibatch. batch: observations int32, masks bool, actions long,
-    old_logp, advantages, returns (float32). Returns (loss, pieces as floats).
+    old_logp, advantages, returns (float32), and optionally ref_logp (B, actions), the reference's
+    log-probabilities worked out beforehand. Returns (loss, pieces as floats).
 
     loss = policy + value_coef * value - entropy_coef * entropy + kl_coef * KL(policy || reference);
     during the value warm-up, value_coef * value only."""
@@ -157,15 +158,20 @@ def ppo_loss(model: RLPolicy, reference: CrforgePolicy, batch: dict, cfg: dict, 
     clipped = ratio.clamp(1.0 - clip, 1.0 + clip) * advantages
     policy = -torch.minimum(unclipped, clipped).mean()
     value_loss = 0.5 * (value - batch["returns"]).pow(2).mean()
-    with torch.no_grad():
-        ref_logits, _ = reference(observations, masks)
-        ref_logp = torch.log_softmax(ref_logits.float(), dim=-1)
+    warmup = in_value_warmup(update, cfg)
+    if "ref_logp" in batch:
+        ref_logp = batch["ref_logp"]
+    elif warmup:
+        ref_logp = logp.detach()  # the policy is frozen at the reference: KL 0, no forward needed
+    else:
+        with torch.no_grad():
+            ref_logits, _ = reference(observations, masks)
+            ref_logp = torch.log_softmax(ref_logits.float(), dim=-1)
     entropy, kl = entropy_and_kl(logp, ref_logp, masks)
     entropy = entropy.mean()
     kl = kl.mean()
     kl_coef = kl_coef_at(update, cfg)
     value_coef = cfg.get("value_coef", 0.5)
-    warmup = in_value_warmup(update, cfg)
     if warmup:
         loss = value_coef * value_loss
     else:
