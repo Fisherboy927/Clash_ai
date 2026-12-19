@@ -1,0 +1,22 @@
+{
+  "init_checkpoint": "runs/crforge_il_8ep/best.pt",
+  "run_dir": "runs/crforge_ppo_smoke",
+  "decks_file": "data/crforge_decks.json",
+  "envs_self": 2,
+  "envs_reference": 2,
+  "envs_snapshot": 2,
+  "threads": 2,
+  "steps": 16,
+  "updates": 4,
+  "epochs": 2,
+  "minibatches": 2,
+  "value_warmup_updates": 2,
+  "snapshot_every": 1,
+  "snapshot_pool": 3,
+  "redeal_every": 3,
+  "eval_every": 2,
+  "eval_envs": 4,
+  "eval_threads": 2,
+  "eval_max_steps": 1500,
+  "save_every": 2
+}

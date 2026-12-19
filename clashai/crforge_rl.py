@@ -13,8 +13,8 @@ They carry the fixes from the design review of 2026-12-19, so the PPO loop start
   `kl_coef_start` to `kl_coef_end` over `kl_decay_updates`. An entropy bonus over 2307 actions
   pushes probability off the wait, so the agent would play cards all the time.
 
-The rollout loop itself (crforge's VectorEnv, GAE) is not here yet. It follows crforge's
-python/examples/ppo.py and calls these pieces; see docs/crforge_rl.md.
+The rollout loop (crforge's VectorBattle, GAE, self-play) is clashai/crforge_ppo.py; see
+docs/crforge_rl.md.
 """
 
 from __future__ import annotations
@@ -56,15 +56,34 @@ def set_dropout(model: nn.Module, p: float) -> int:
     return changed
 
 
+def imitation_model_config(state: dict) -> dict:
+    """The model settings of a crforge_train checkpoint's state, with dropout 0 as RL rebuilds it."""
+    model_cfg = dict(state["config"]["model"])
+    model_cfg["dropout"] = 0.0
+    return model_cfg
+
+
 def load_imitation(checkpoint: str, device="cpu"):
     """The imitation policy of a crforge_train checkpoint, rebuilt with dropout 0.
     Returns (policy, checkpoint state)."""
     state = torch.load(checkpoint, map_location=device, weights_only=False)
-    model_cfg = dict(state["config"]["model"])
-    model_cfg["dropout"] = 0.0
-    policy = build_policy(state["metadata"], model_cfg)
+    policy = build_policy(state["metadata"], imitation_model_config(state))
     policy.load_state_dict(state["model"])
     return policy.to(device), state
+
+
+def load_rl(checkpoint: str, device="cpu"):
+    """The RLPolicy of a crforge_ppo checkpoint (kind "crforge_rl"), in eval mode.
+    Returns (model, checkpoint state)."""
+    state = torch.load(checkpoint, map_location=device, weights_only=False)
+    if state.get("kind") != "crforge_rl":
+        raise ValueError(f"{checkpoint} is not an RL checkpoint (kind crforge_rl)")
+    policy = build_policy(state["metadata"], state["model_config"])
+    cfg = state["config"]
+    model = RLPolicy(policy, cfg.get("value_width", 256), cfg.get("value_detach_trunk", True))
+    model.load_state_dict(state["model"])
+    model.eval()
+    return model.to(device), state
 
 
 def make_reference(policy: CrforgePolicy) -> CrforgePolicy:
@@ -121,7 +140,8 @@ def entropy_and_kl(logp: torch.Tensor, ref_logp: torch.Tensor, masks: torch.Tens
 
 def ppo_loss(model: RLPolicy, reference: CrforgePolicy, batch: dict, cfg: dict, update: int):
     """The loss of one PPO minibatch. batch: observations int32, masks bool, actions long,
-    old_logp, advantages, returns (float32). Returns (loss, pieces as floats).
+    old_logp, advantages, returns (float32), and optionally ref_logp (B, actions), the reference's
+    log-probabilities worked out beforehand. Returns (loss, pieces as floats).
 
     loss = policy + value_coef * value - entropy_coef * entropy + kl_coef * KL(policy || reference);
     during the value warm-up, value_coef * value only."""
@@ -138,15 +158,20 @@ def ppo_loss(model: RLPolicy, reference: CrforgePolicy, batch: dict, cfg: dict, 
     clipped = ratio.clamp(1.0 - clip, 1.0 + clip) * advantages
     policy = -torch.minimum(unclipped, clipped).mean()
     value_loss = 0.5 * (value - batch["returns"]).pow(2).mean()
-    with torch.no_grad():
-        ref_logits, _ = reference(observations, masks)
-        ref_logp = torch.log_softmax(ref_logits.float(), dim=-1)
+    warmup = in_value_warmup(update, cfg)
+    if "ref_logp" in batch:
+        ref_logp = batch["ref_logp"]
+    elif warmup:
+        ref_logp = logp.detach()  # the policy is frozen at the reference: KL 0, no forward needed
+    else:
+        with torch.no_grad():
+            ref_logits, _ = reference(observations, masks)
+            ref_logp = torch.log_softmax(ref_logits.float(), dim=-1)
     entropy, kl = entropy_and_kl(logp, ref_logp, masks)
     entropy = entropy.mean()
     kl = kl.mean()
     kl_coef = kl_coef_at(update, cfg)
     value_coef = cfg.get("value_coef", 0.5)
-    warmup = in_value_warmup(update, cfg)
     if warmup:
         loss = value_coef * value_loss
     else:
