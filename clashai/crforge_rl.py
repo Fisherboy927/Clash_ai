@@ -13,8 +13,8 @@ They carry the fixes from the design review of 2026-12-19, so the PPO loop start
   `kl_coef_start` to `kl_coef_end` over `kl_decay_updates`. An entropy bonus over 2307 actions
   pushes probability off the wait, so the agent would play cards all the time.
 
-The rollout loop itself (crforge's VectorEnv, GAE) is not here yet. It follows crforge's
-python/examples/ppo.py and calls these pieces; see docs/crforge_rl.md.
+The rollout loop (crforge's VectorBattle, GAE, self-play) is clashai/crforge_ppo.py; see
+docs/crforge_rl.md.
 """
 
 from __future__ import annotations
@@ -56,15 +56,34 @@ def set_dropout(model: nn.Module, p: float) -> int:
     return changed
 
 
+def imitation_model_config(state: dict) -> dict:
+    """The model settings of a crforge_train checkpoint's state, with dropout 0 as RL rebuilds it."""
+    model_cfg = dict(state["config"]["model"])
+    model_cfg["dropout"] = 0.0
+    return model_cfg
+
+
 def load_imitation(checkpoint: str, device="cpu"):
     """The imitation policy of a crforge_train checkpoint, rebuilt with dropout 0.
     Returns (policy, checkpoint state)."""
     state = torch.load(checkpoint, map_location=device, weights_only=False)
-    model_cfg = dict(state["config"]["model"])
-    model_cfg["dropout"] = 0.0
-    policy = build_policy(state["metadata"], model_cfg)
+    policy = build_policy(state["metadata"], imitation_model_config(state))
     policy.load_state_dict(state["model"])
     return policy.to(device), state
+
+
+def load_rl(checkpoint: str, device="cpu"):
+    """The RLPolicy of a crforge_ppo checkpoint (kind "crforge_rl"), in eval mode.
+    Returns (model, checkpoint state)."""
+    state = torch.load(checkpoint, map_location=device, weights_only=False)
+    if state.get("kind") != "crforge_rl":
+        raise ValueError(f"{checkpoint} is not an RL checkpoint (kind crforge_rl)")
+    policy = build_policy(state["metadata"], state["model_config"])
+    cfg = state["config"]
+    model = RLPolicy(policy, cfg.get("value_width", 256), cfg.get("value_detach_trunk", True))
+    model.load_state_dict(state["model"])
+    model.eval()
+    return model.to(device), state
 
 
 def make_reference(policy: CrforgePolicy) -> CrforgePolicy:

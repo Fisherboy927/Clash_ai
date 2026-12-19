@@ -1,37 +1,78 @@
-# RL fine-tuning setup (before PPO)
+# RL fine-tuning (PPO self-play in crforge)
 
-`clashai/crforge_rl.py` holds the pieces the PPO loop will use to fine-tune the imitation policy
-in crforge's Ladder environment. They apply the fixes from the model design review (2026-12-19).
-The rollout loop itself (crforge's `VectorEnv`, GAE) is the next step; it should follow crforge's
-`python/examples/ppo.py` and call these pieces.
+`clashai/crforge_ppo.py` fine-tunes the imitation policy ([crforge_training.md](crforge_training.md))
+by playing crforge's Ladder battles. The loop follows crforge's `python/examples/ppo.py`; the model
+and loss pieces are in `clashai/crforge_rl.py`.
 
-| Fix | Why | Where |
-|---|---|---|
-| Fresh value head on the trunk (detached by default) | The win head overfits: validation loss 0.70, no better than a constant guess (0.69) | `RLPolicy`, `value_width`, `value_detach_trunk` |
-| Dropout 0 | With dropout, PPO's ratio is noisy even when the policy hasn't changed | `load_imitation`, `set_dropout` |
-| Value warm-up | The first policy updates need sensible advantages | `value_warmup_updates`, `set_policy_trainable`, `in_value_warmup` |
-| Entropy bonus 0 | ppo.py's 0.01 over 2307 actions pushes probability off the wait, so the agent spams cards | `entropy_coef` |
-| KL penalty to the frozen imitation policy, decaying | Keeps what imitation learned while RL improves it | `make_reference`, `kl_coef_start/end`, `kl_decay_updates`, `ppo_loss` |
+**Data rule:** the deck pool, checkpoints and ONNX files come from scraped replays. They stay in
+`data/`, `runs/` (gitignored) and private Hugging Face repos. Never commit or publish them.
 
-Starting values are in `configs/crforge_ppo.json`. They are untuned first guesses.
+## What it does
 
-## How the loop should use it
+- **Start:** the 8-epoch imitation checkpoint (`crforge_il_8ep/best.pt` in the private model repo),
+  rebuilt with dropout 0, plus a fresh value head. A frozen copy is the reference for the KL penalty.
+- **Battles:** `envs_self` battles where the learner plays both seats, `envs_reference` against the
+  frozen imitation policy, `envs_snapshot` against a past copy of the learner. Every `snapshot_every`
+  updates the learner joins the snapshot pool (the imitation policy always stays in it).
+- **Decks:** each side draws a real deck (cards and evolution/hero slots) from `data/crforge_decks.json`,
+  made by `clashai/crforge_decks.py` from the dataset. Cards and towers at level 16 (almost every row
+  of the dataset). All battles restart with new decks every `redeal_every` updates.
+- **Reward:** +1 win, -1 loss, 0 draw, plus `shaping` x the change of the tower balance. Episodes cut
+  short (fault or `max_ticks`) and episodes still running at a rollout's end bootstrap from the value.
+- **Update:** GAE, then clipped PPO with a KL penalty to the imitation policy and no entropy bonus.
+  The first `value_warmup_updates` updates train only the value head. Epochs stop early once the
+  policy moves more than `target_kl` from the rollout policy.
+- **Evaluation:** every `eval_every` updates, `eval_envs` battles against the imitation policy on fixed
+  seeds and decks, each matchup played from both sides. `best.pt` is the best score
+  ((wins + draws/2) / episodes). The imitation policy scores about 0.5 against itself.
 
-```python
-model, reference, metadata = build_rl(cfg["init_checkpoint"], cfg, device)
-opt = torch.optim.AdamW(model.parameters(), lr=cfg["lr"])
-for update in range(updates):
-    set_policy_trainable(model, not in_value_warmup(update, cfg))
-    # rollouts with model (logits, value), GAE -> batches of
-    # observations, masks, actions, old_logp, advantages, returns
-    for batch in minibatches:
-        loss, pieces = ppo_loss(model, reference, batch, cfg, update)
-        opt.zero_grad(); loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), cfg["max_grad_norm"]); opt.step()
+| Fix from the design review | Where |
+|---|---|
+| Fresh value head on the detached trunk (the win head overfits) | `RLPolicy`, `value_width`, `value_detach_trunk` |
+| Dropout 0, so rollout and update log-probs agree | `load_imitation`, `set_dropout` |
+| Value warm-up with the policy frozen; value head lr `value_lr` | `value_warmup_updates`, `set_policy_trainable` |
+| Entropy bonus 0 (0.01 over 2307 actions makes the agent spam cards) | `entropy_coef` |
+| Decaying KL penalty to the frozen imitation policy | `kl_coef_start/end`, `kl_decay_updates`, `ppo_loss` |
+
+Settings are in `configs/crforge_ppo.json`. They are untuned first guesses.
+
+## Run it
+
+On RunPod (any CUDA GPU, **16+ vCPUs**: crforge steps the battles on CPU threads; 20 GB volume;
+`HF_TOKEN` set as for imitation training):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/fisherboy927/clash_ai/main/scripts/runpod_ppo.sh | bash
 ```
 
-Watch `kl_ref` (distance from the imitation policy) and the play rate in rollouts. A play rate
-climbing far above the imitation model's (about 5% of decisions) means the agent is spamming cards.
+It builds crforge (JDK 21, game tables from the CDN), downloads the imitation checkpoint, builds the
+deck pool, trains (resuming from `last.pt`), exports `model.onnx` and uploads the run to
+`crforge_ppo/` in the private model repo. Set `threads` and `eval_threads` to about the pod's vCPUs.
 
-Exporting an RL checkpoint to ONNX for the desktop app (value from the new value head) is not done
-yet; `crforge_export.py` reads imitation checkpoints only.
+Locally (crforge built as in [crforge_data.md](crforge_data.md), its `python/` package installed):
+
+```bash
+python -m clashai.crforge_decks --repo Fisherboy927/clash-crforge-il --out data/crforge_decks.json
+python -m clashai.crforge_ppo --config configs/crforge_ppo_smoke_cpu.json \
+  --install ../crforge/env/build/install/env --tables ~/.crforge/tables/17.456.261210 --device cpu
+python -m clashai.crforge_export --checkpoint runs/crforge_ppo_smoke/best.pt --out model.onnx \
+  --deck <8 cards> --deck-slots <8 flags>     # crforge's desktop needs a deck for this model
+```
+
+Tests: `CRFORGE_INSTALL=../crforge/env/build/install/env pytest tests/test_crforge_ppo.py` also runs
+a tiny training on crforge's synthetic environments.
+
+## What to watch
+
+- `eval_log.jsonl`: `score` against the imitation policy. It should climb above 0.5.
+- `train_log.jsonl`: `play_rate` (the imitation policy plays on about 3-5% of decisions; far above
+  that means card spam), `kl_ref` (distance from the imitation policy), `explained_variance` (the
+  value head, should rise during warm-up), `approx_kl_old` and `epochs_run` (frequent early stops
+  mean the learning rate is too high), `faults`.
+
+## Checked (2026-12-19, CPU, no GPU run yet)
+
+- 5 updates on real Ladder battles from the 8-epoch checkpoint: full episodes end and are counted,
+  evaluation finishes, about 230 decisions/s on 2 CPU threads.
+- An RL checkpoint exported to ONNX matches torch and plays a whole battle in crforge's desktop test
+  (`ModelOpponentTest`: 737 decisions, 37 plays, 0 refused).
