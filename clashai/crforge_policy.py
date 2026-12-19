@@ -154,6 +154,7 @@ class CrforgePolicy(nn.Module):
                  dropout: float = 0.1):
         super().__init__()
         self.schema = schema
+        self.width = width
         self.entities = min(entities, schema.max_entities)
         self.obs_ints = schema.obs_ints(self.entities)
         self.slots = schema.hand_slots
@@ -369,6 +370,11 @@ class CrforgePolicy(nn.Module):
         return parts, hand
 
     def forward(self, observations: torch.Tensor, masks: torch.Tensor):
+        logits, win_logit, _ = self.forward_with_trunk(observations, masks)
+        return logits, win_logit
+
+    def forward_with_trunk(self, observations: torch.Tensor, masks: torch.Tensor):
+        """forward, plus the trunk features (B, width) that the RL value head reads."""
         batch = observations.shape[0]
         header = observations[:, : self.schema.header_ints]
         rows = observations[:, self.schema.header_ints: self.obs_ints].reshape(
@@ -389,7 +395,7 @@ class CrforgePolicy(nn.Module):
         ], dim=1)
         logits = logits.masked_fill(~masks, CLOSED)
         win_logit = self.win_head(trunk).float().squeeze(-1)
-        return logits, win_logit
+        return logits, win_logit, trunk
 
 
 def build_policy(metadata: dict, model_cfg: dict) -> CrforgePolicy:

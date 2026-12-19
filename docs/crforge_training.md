@@ -17,6 +17,9 @@ Hugging Face repos. Never commit or publish them.
   (wait, slot logit + tile logit given the slot's card, abilities), plus a win head.
 - About 5.4M parameters (`configs/crforge_gpu.json`).
 
+Fine-tuning with RL (PPO) in crforge starts from this model; the setup it needs is in
+[crforge_rl.md](crforge_rl.md).
+
 ## Loss and splits
 
 - `act`: wait or play, with wait rows weighted by `wait_keep_every` (10) since the labeller kept
@@ -39,7 +42,9 @@ Hugging Face repos. Never commit or publish them.
    `metrics_test.json`, `best.pt`, `model.onnx`; the same files are uploaded to the private model
    repo `Fisherboy927/clash-crforge-policy` (`UPLOAD=0` to skip).
 
-Rerunning the script resumes after the last finished epoch. For the 8-epoch run, set
+`best.pt` is the epoch with the lowest validation policy loss (act + choice); the win loss is left
+out because the win head overfits. Rerunning the script resumes after the last finished epoch; an
+epoch cut short by `max_hours` runs again from its start. For the 8-epoch run, set
 `CONFIG=configs/crforge_gpu_8ep.json`; it writes to `crforge_il_8ep/`, next to the first run.
 
 ## Run locally

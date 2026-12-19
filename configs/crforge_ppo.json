@@ -1,0 +1,17 @@
+{
+  "init_checkpoint": "runs/crforge_il_8ep/best.pt",
+  "run_dir": "runs/crforge_ppo",
+  "value_width": 256,
+  "value_detach_trunk": true,
+  "value_warmup_updates": 50,
+  "clip": 0.2,
+  "gamma": 0.999,
+  "gae_lambda": 0.95,
+  "value_coef": 0.5,
+  "entropy_coef": 0.0,
+  "kl_coef_start": 0.1,
+  "kl_coef_end": 0.01,
+  "kl_decay_updates": 2000,
+  "lr": 3e-5,
+  "max_grad_norm": 0.5
+}
