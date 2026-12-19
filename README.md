@@ -2,6 +2,7 @@
 An AI Clash Royale Player
 
 Current model: an imitation policy on crforge-labelled replays, playable in crforge ([docs/crforge_training.md](docs/crforge_training.md); data: [docs/crforge_data.md](docs/crforge_data.md)).
+Real-game testing on a Mac (Training Camp, through ClashRoyaleBuildABot): [docs/real_game.md](docs/real_game.md).
 
 ## Warm-up model on replay data (private prototype)
 
