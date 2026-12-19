@@ -11,6 +11,12 @@ Loss per row, from the one masked categorical over all actions:
 - win:    binary cross-entropy of the win head on rows of decided battles (weighted as act)
 total = act + choice_weight * choice + win_weight * win
 
+best.pt is the epoch with the lowest validation policy loss (act + choice_weight * choice). The win
+loss is left out of that choice: the win head overfits and would otherwise pick an older policy.
+
+A run stopped by max_hours or max_steps in the middle of an epoch saves last.pt marked as an
+unfinished epoch, and --resume runs that epoch again from its start.
+
 Checkpoints and logs go to run_dir (gitignored, never committed): best.pt, last.pt, train_log.json.
 """
 
@@ -192,6 +198,7 @@ def evaluate(model, files, cfg, device, amp_dtype, workers, act_rate=None) -> di
     out["choice"] = sums["choice"] / max(sums["plays"], 1.0)
     out["win"] = sums["win"] / max(sums["win_w"], 1e-9)
     out["total"] = out["act"] + cfg["choice_weight"] * out["choice"] + cfg["win_weight"] * out["win"]
+    out["policy"] = policy_loss(out, cfg)
     out["choice_uniform"] = sums["choice_uniform"] / max(sums["plays"], 1.0)
     if act_rate is not None:
         out["act_constant"] = sums["act_constant"] / sums["w"]
@@ -214,10 +221,42 @@ def evaluate(model, files, cfg, device, amp_dtype, workers, act_rate=None) -> di
     return out
 
 
-def save_checkpoint(path, model, opt, cfg, metadata, epoch, step, rows_seen, act_rate, val, best):
+def policy_loss(val: dict, cfg: dict):
+    """The validation loss best.pt is chosen on: act + choice_weight * choice, without the win loss.
+    None when the metrics have no act or choice (no validation rows)."""
+    if "act" not in val or "choice" not in val:
+        return None
+    return val["act"] + cfg["choice_weight"] * val["choice"]
+
+
+def best_from_log(log: list, cfg: dict):
+    """The lowest policy loss over the logged epochs (None if none has one). Recomputed from the
+    log on resume, so a last.pt written before best.pt was chosen on the policy loss resumes right."""
+    best = None
+    for entry in log:
+        value = policy_loss(entry.get("val", {}), cfg)
+        if value is None:
+            continue
+        if best is None or value < best:
+            best = value
+    return best
+
+
+def resume_point(state: dict):
+    """Where a resumed run starts: (epoch, rows_seen). An epoch that was stopped in the middle runs
+    again from its start, with rows_seen put back to that start so the learning-rate schedule
+    lines up. Checkpoints written before the flag existed count as finished epochs."""
+    if state.get("epoch_complete", True):
+        return state["epoch"] + 1, state["rows_seen"]
+    return state["epoch"], state.get("epoch_start_rows", state["rows_seen"])
+
+
+def save_checkpoint(path, model, opt, cfg, metadata, epoch, step, rows_seen, act_rate, val, best,
+                    epoch_complete=True, epoch_start_rows=0):
     torch.save({"model": model.state_dict(), "optimizer": opt.state_dict(), "config": cfg,
                 "metadata": metadata, "epoch": epoch, "step": step, "rows_seen": rows_seen,
-                "act_rate": act_rate, "val": val, "best": best}, path)
+                "act_rate": act_rate, "val": val, "best": best, "best_metric": "policy",
+                "epoch_complete": epoch_complete, "epoch_start_rows": epoch_start_rows}, path)
 
 
 def main():
@@ -300,10 +339,8 @@ def main():
         state = torch.load(last_path, map_location=device, weights_only=False)
         model.load_state_dict(state["model"])
         opt.load_state_dict(state["optimizer"])
-        start_epoch = state["epoch"] + 1
+        start_epoch, rows_seen = resume_point(state)
         step = state["step"]
-        rows_seen = state["rows_seen"]
-        best = state["best"]
         if state.get("act_rate") is not None:
             act_w = 1.0
             act_plays = state["act_rate"]
@@ -311,7 +348,11 @@ def main():
         if os.path.exists(log_path):
             with open(log_path) as f:
                 log = json.load(f)
-        print(f"resumed after epoch {state['epoch']} (step {step})", flush=True)
+        best = best_from_log(log, cfg)
+        if start_epoch == state["epoch"]:
+            print(f"resumed in unfinished epoch {state['epoch']} (step {step}): running it again", flush=True)
+        else:
+            print(f"resumed after epoch {state['epoch']} (step {step})", flush=True)
 
     max_seconds = cfg.get("max_hours", 0) * 3600
     max_steps = cfg.get("max_steps", 0)
@@ -323,6 +364,10 @@ def main():
     for epoch in range(start_epoch, cfg["epochs"]):
         if stop:
             break
+        if max_seconds and time.time() - t0 > max_seconds:
+            print(f"stopping: max_hours {cfg['max_hours']} reached before epoch {epoch}", flush=True)
+            break
+        epoch_start_rows = rows_seen
         for batch in make_loader(files["train"], model, cfg, True, epoch, device, workers):
             if max_steps and step >= max_steps:
                 stop = True
@@ -365,18 +410,22 @@ def main():
                 eta = left / max(rows_this_run / elapsed, 1e-9)
                 print(f"epoch {epoch} step {step} {msg} lr {lr:.2e} {rows_this_run / elapsed:.0f} rows/s "
                       f"elapsed {elapsed / 60:.1f} min eta {eta / 60:.1f} min", flush=True)
+        # stop is only set inside the batch loop, so it means this epoch was cut short.
+        complete = not stop
         act_rate = act_plays / max(act_w, 1e-9)
         val = evaluate(model, files["val"], cfg, device, amp_dtype, workers, act_rate)
-        print(f"epoch {epoch} val {json.dumps(val)}", flush=True)
-        log.append({"epoch": epoch, "step": step, "rows_seen": rows_seen, "val": val,
+        print(f"epoch {epoch} val {json.dumps(val)}" + ("" if complete else " (unfinished epoch)"), flush=True)
+        log.append({"epoch": epoch, "complete": complete, "step": step, "rows_seen": rows_seen, "val": val,
                     "elapsed_s": round(time.time() - t0, 1)})
-        is_best = best is None or val.get("total", float("inf")) < best
+        score = val.get("policy")
+        is_best = score is not None and (best is None or score < best)
         if is_best:
-            best = val.get("total")
-        save_checkpoint(last_path, model, opt, cfg, metadata, epoch, step, rows_seen, act_rate, val, best)
+            best = score
+        save_checkpoint(last_path, model, opt, cfg, metadata, epoch, step, rows_seen, act_rate, val, best,
+                        complete, epoch_start_rows)
         if is_best:
             save_checkpoint(os.path.join(cfg["run_dir"], "best.pt"), model, opt, cfg, metadata, epoch, step,
-                            rows_seen, act_rate, val, best)
+                            rows_seen, act_rate, val, best, complete, epoch_start_rows)
         with open(os.path.join(cfg["run_dir"], "train_log.json"), "w") as f:
             json.dump(log, f, indent=1)
     print("done", flush=True)
